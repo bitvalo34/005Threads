@@ -1,0 +1,24 @@
+# Build output
+build/
+
+# Object files
+*.o
+
+# Binaries
+log_analyzer
+log_analyzer.exe
+
+# Test logs (keep only the small access.log)
+logs/
+
+# VS Code
+.vscode/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Editor swap/backup files
+*.swp
+*.swo
+*~

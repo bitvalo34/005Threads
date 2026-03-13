@@ -8,7 +8,10 @@
 
 This lab develops a multi-threaded web log analyzer whose purpose is to process large log files more efficiently. The assignment requires counting requests per unique IP, identifying the most visited URL, tallying HTTP errors between 400 and 599, and comparing single-thread versus multi-thread execution.
 
-The implementation documented in detail in this README corresponds to the Linux/WSL version developed with `pthread`, `Makefile`, and `run.sh`. The Windows section is reserved to be completed by Adrian, who is in charge of that part of the lab.
+The project includes two implementations:
+
+- **Linux/WSL version** (by Erwin): uses `pthread` for threading, with local results per thread and a merge step. Compiled with `gcc` via `Makefile`.
+- **Windows version** (by Adrian): uses the Win32 API (`CreateThread`, `CRITICAL_SECTION`) for threading, with shared global hash tables protected by a critical section. Can be compiled natively on Windows or cross-compiled from WSL using MinGW.
 
 ## Objective
 
@@ -30,31 +33,39 @@ According to the lab guide, the solution must:
 
 ```text
 .
-├── main_linux.c
-├── main_windows.c
-├── log_processor.h
-├── log_processor.c
-├── Makefile
-├── run.sh
-├── run.bat
-└── access.log
+├── main_linux.c            # Linux entry point (Erwin)
+├── log_processor.h         # Linux structures and prototypes
+├── log_processor.c         # Linux core logic
+├── windows/
+│   ├── main_windows.c      # Windows entry point (Adrian)
+│   ├── log_processor_win.h # Windows thread data structures
+│   ├── log_processor_win.c # Windows log processing worker
+│   ├── hash_table.h        # Hash table interface
+│   └── hash_table.c        # Hash table implementation
+├── Makefile                # Builds Linux and Windows targets
+├── run.sh                  # Execution script for both versions
+├── run.bat                 # Native Windows execution script
+├── access.log              # Small test log (5 lines)
+└── logs/                   # Generated test logs
+    ├── small.log           # 100 lines
+    ├── medium.log          # 1,000 lines
+    ├── large.log           # 10,000 lines
+    └── xlarge.log          # 100,000 lines
 ```
 
 ## Solution Approach
 
-The implementation followed a progressive order to facilitate testing and explanation:
+Both implementations follow the same general approach:
 
-1. Correctly parse a single log line.
-2. Validate the logic with a baseline single-thread run.
-3. Split the entire file into blocks of lines.
-4. Assign a range to each thread.
-5. Process each block with local results.
-6. Merge all results at the end.
-7. Print the summary and compare times.
+1. Load the log file into memory.
+2. Divide the lines among the available threads.
+3. Each thread parses its assigned lines and extracts IP, URL, and status code.
+4. Combine the results.
+5. Print unique IPs, the most visited URL, and total HTTP errors.
 
-This approach helps separate parsing errors from concurrency errors.
+The key difference lies in how each version handles concurrency and data aggregation.
 
-## General Operation of the Linux Version
+## Linux Version (Erwin)
 
 ### 1. Loading the File into Memory
 
@@ -120,97 +131,169 @@ Upon completion, the program prints:
 
 Additionally, it compares the summary from the baseline run with the multi-thread run to verify that both results agree on the main points.
 
+## Windows Version (Adrian)
+
+### 1. Loading the File into Memory
+
+In `main_windows.c`, the file is opened with `fopen()` and read line by line with `fgets()` into a statically allocated 2D array (`char lines[MAX_LINES][MAX_LINE_LENGTH]`). The constants `MAX_LINES` (200,000) and `MAX_LINE_LENGTH` (512) are defined in `log_processor_win.h`.
+
+### 2. Data Structures — Hash Table
+
+The Windows version uses a dedicated hash table implementation (`hash_table.c` / `hash_table.h`) for counting IPs and URLs. The hash table uses separate chaining for collision handling with a table size of 10,007 buckets. Two global `HashTable` instances are used: one for IPs and one for URLs. Key operations:
+
+- `init_table()` — initializes all buckets to NULL
+- `insert()` — inserts a key or increments its count if it already exists
+- `find_max()` — scans the entire table to find the key with the highest count
+
+### 3. Threading with the Win32 API
+
+Instead of `pthread`, the Windows version uses the Win32 threading API:
+
+- **`CreateThread()`** — creates each worker thread
+- **`WaitForMultipleObjects()`** — waits for all threads to finish (equivalent to calling `pthread_join()` on each thread)
+
+The thread count is fixed at 4 (`#define THREAD_COUNT 4`). Lines are divided into equal chunks, with the last thread taking any remainder.
+
+### 4. Synchronization
+
+The Windows version uses a **`CRITICAL_SECTION`** to protect access to the shared global hash tables and the error counter. Each thread locks the critical section before inserting into the IP/URL tables or incrementing the error count, and unlocks it immediately after.
+
+This is a different strategy from the Linux version, which avoids locks entirely by giving each thread its own local result set.
+
+### 5. Log Parsing
+
+In `log_processor_win.c`, parsing is done inline with `sscanf()`:
+
+```c
+sscanf(data->lines[i], "%63s - - [%*[^]]] \"%*s %255[^\"]\" %d", ip, url, &status);
+```
+
+This extracts the IP, URL, and status code in a single call. Lines that don't match the expected format are skipped.
+
+### 6. Final Output
+
+After all threads complete, the program prints:
+
+- total unique IPs (counted by traversing the IP hash table)
+- most visited URL (found via `find_max()`)
+- total HTTP errors
+
+### Comparison Between Linux and Windows Approaches
+
+| Aspect | Linux (Erwin) | Windows (Adrian) |
+|---|---|---|
+| Threading API | `pthread_create` / `pthread_join` | `CreateThread` / `WaitForMultipleObjects` |
+| Data sharing | Local results per thread, merged at end | Shared global hash tables with lock |
+| Synchronization | None needed (local data) | `CRITICAL_SECTION` around shared writes |
+| Data structure | Dynamic arrays with linear search | Hash table with separate chaining |
+| Thread count | Configurable via CLI argument | Fixed at 4 |
+| Timing | Compares single-thread vs multi-thread | Not measured |
+
 ## Main Files and Their Responsibilities
 
 ### `main_linux.c`
-Controls the overall program flow. This is where file reading, thread creation, waiting with `pthread_join()`, result merging, and final output take place.
+Controls the overall program flow for Linux. File reading, thread creation, waiting with `pthread_join()`, result merging, and final output.
 
-### `log_processor.h`
-Defines the main structures and prototypes for the processing functions.
+### `log_processor.h` / `log_processor.c`
+Linux core logic: parser, counting, per-thread worker, and partial result merging.
 
-### `log_processor.c`
-Contains the core lab logic: parser, counting, per-thread worker, and partial result merging.
+### `windows/main_windows.c`
+Controls the overall program flow for Windows. File reading, thread creation with `CreateThread`, waiting with `WaitForMultipleObjects`, and final output.
+
+### `windows/log_processor_win.h` / `windows/log_processor_win.c`
+Windows thread data structure and the `process_logs` worker function.
+
+### `windows/hash_table.h` / `windows/hash_table.c`
+Hash table implementation used by the Windows version for IP and URL counting.
 
 ### `Makefile`
-Automates compilation of the Linux version.
+Automates compilation of both linux and Windows (cross-compiled) versions. All build artifacts go to the `build/` directory.
 
 ### `run.sh`
-Facilitates quick execution of the lab with default arguments.
+Execution script that supports both versions with a `--windows` flag.
+
+### `run.bat`
+Native Windows compilation and execution script for use in Command Prompt.
 
 ## Compilation and Execution
 
-### Compile
+### Linux — Compile and Run
 
 ```bash
-make
+make                    # compile release
+make run                # compile + run (access.log, 4 threads)
+make run LOG=logs/large.log THREADS=8
+make run1               # single-thread run
+make benchmark          # compare 1, 2, 4, 8 threads
+make benchmark LOG=logs/xlarge.log
 ```
 
-### Run with the Script
+### Linux — Run Manually
 
 ```bash
-chmod +x run.sh
-./run.sh
+./build/log_analyzer access.log 4
+./build/log_analyzer logs/large.log 8
 ```
 
-### Run Manually
+### Windows (cross-compiled from WSL)
+
+Requires MinGW: `sudo apt install gcc-mingw-w64-x86-64`
 
 ```bash
-./log_analyzer access.log 4
+make windows            # cross-compile .exe
+make run-win            # cross-compile + run
+make run-win LOG=logs/large.log
 ```
 
-By default, `run.sh` uses:
+### Windows (native, using run.bat)
 
-- `access.log`
-- `4` threads
+On a Windows machine with `gcc` installed (MinGW/MSYS2), place all Windows source files in the same directory as `access.log` and run:
 
-## Testing Strategy
+```cmd
+run.bat
+```
 
-### Small Log
-Used to verify correctness:
+### Other Make Targets
 
-- correct parsing
-- correct counting
-- correct merging
-- output consistent with the guide's example
+```bash
+make debug              # compile with debug symbols
+make clean              # remove build/ directory
+make rebuild            # clean + compile
+make help               # show all targets
+```
 
-### Large Log
-Used to better observe the effect of parallelism. When the file is very small, the cost of creating threads can make the time difference barely noticeable.
+## Test Logs
+
+| File | Lines | Size | Purpose |
+|---|---|---|---|
+| `access.log` | 5 | ~300 B | Verify basic parsing and correctness |
+| `logs/small.log` | 100 | ~6 KB | Quick correctness check with more variety |
+| `logs/medium.log` | 1,000 | ~59 KB | Moderate test |
+| `logs/large.log` | 10,000 | ~584 KB | Observe parallelism benefits |
+| `logs/xlarge.log` | 100,000 | ~5.7 MB | Clearly measure single vs multi-thread performance |
 
 ## Relevant Technical Decisions
 
 ### Load First, Distribute Later
-Instead of performing concurrent reads directly from the file, all lines are loaded first and then distributed by ranges. This simplifies explanation and work control.
+Both versions load the entire file before distributing work. This simplifies thread assignment and avoids concurrent file I/O.
 
-### One Local Result per Thread
-This decision reduces the risk of conflicts during processing.
+### Linux: One Local Result per Thread
+Eliminates the need for locks during processing. Results are merged once after all threads finish.
+
+### Windows: Shared Hash Tables with Critical Section
+Simpler code structure, but threads must synchronize on every insertion. The critical section is lightweight compared to a full mutex.
 
 ### Keep the Parser Focused
-Only the fields necessary to fulfill the guide are extracted.
-
-### Validate with a Single-Thread Baseline
-Allows comparison of both correctness and time.
+Both versions extract only the IP, URL, and status code — the minimum fields required by the assignment.
 
 ## Limitations and Future Improvements
 
-- Replace dynamic arrays with hash tables to speed up lookups
-- Add a more detailed per-thread report
-- Generate more comprehensive benchmarks
-- Complete and integrate the Windows version
-
-## Section Reserved for Windows
-
-> This part is intentionally left open for Adrian to document the Windows version.
-
-### Planned Files
-- `main_windows.c`
-- `run.bat`
-
-### Items to Complete
-- Thread creation on Windows
-- Equivalent synchronization mechanism
-- Compilation and execution process on that platform
-- Comparison between both implementations if applicable
+- The Linux version could replace dynamic arrays with hash tables to speed up lookups
+- The Windows version could use local results per thread to reduce lock contention
+- Add timing to the Windows version for a direct performance comparison
+- Make the Windows thread count configurable via command-line arguments
+- Generate more comprehensive benchmarks across both platforms
 
 ## Final Remarks
 
-The value of this lab is not solely in creating threads, but in distributing the workload well, keeping partial results independent, and reconstructing a correct answer at the end. This workflow makes the program easier to test, explain, and defend during the presentation.
+The value of this lab is not solely in creating threads, but in distributing the workload well, keeping partial results independent, and reconstructing a correct answer at the end. Both implementations achieve the same goal using different platform APIs and synchronization strategies, demonstrating that the core concepts of parallel processing apply regardless of the operating system.
